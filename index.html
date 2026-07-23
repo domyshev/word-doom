@@ -1,0 +1,758 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WORD DOOM — стреляй по словам</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body {
+    font-family: 'Courier New', monospace;
+    color: #0f0;
+    display: flex; align-items: center; justify-content: center;
+    cursor: crosshair;
+    user-select: none;
+  }
+  #wrap {
+    position: relative;
+    width: 100vw; height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+    background: #111;
+  }
+  canvas { background: #000; display: block; image-rendering: pixelated; }
+  #hud {
+    position: absolute; inset: 0; pointer-events: none;
+    font-family: 'Courier New', monospace;
+  }
+  #stats {
+    position: absolute; left: 12px; bottom: 12px;
+    font-size: 16px; line-height: 1.5;
+    text-shadow: 0 0 6px #000, 2px 2px 0 #000;
+    color: #cfc;
+  }
+  #stats b { color: #ff0; }
+  #target {
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+    font-size: 14px; color: #fa0; text-shadow: 0 0 6px #000, 2px 2px 0 #000;
+    height: 18px;
+  }
+  #crosshair {
+    position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    width: 22px; height: 22px;
+  }
+  #crosshair::before, #crosshair::after {
+    content: ''; position: absolute; background: rgba(255,40,40,.9);
+    box-shadow: 0 0 4px #f00;
+  }
+  #crosshair::before { left: 50%; top: 0; width: 2px; height: 100%; transform: translateX(-50%); }
+  #crosshair::after  { top: 50%; left: 0; height: 2px; width: 100%; transform: translateY(-50%); }
+  #minimap {
+    position: absolute; right: 12px; top: 12px;
+    border: 2px solid #2a2; background: rgba(0,20,0,.6);
+    image-rendering: pixelated;
+  }
+  #flash {
+    position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(circle, rgba(255,220,120,.0), rgba(255,220,120,.0));
+    transition: background 60ms;
+  }
+  #damage {
+    position: absolute; inset: 0; pointer-events: none; opacity: 0;
+    background: radial-gradient(circle at center, rgba(255,0,0,0) 40%, rgba(255,0,0,.55) 100%);
+    transition: opacity 120ms;
+  }
+  #overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+    background: rgba(0,0,0,.82); color: #0f0; gap: 14px; padding: 20px;
+    z-index: 10;
+  }
+  #overlay h1 { font-size: 40px; letter-spacing: 4px; color: #f30; text-shadow: 0 0 18px #f00; }
+  #overlay p { font-size: 16px; color: #9f9; max-width: 560px; line-height: 1.6; }
+  #overlay .keys { color: #ff0; }
+  #overlay button {
+    pointer-events: auto; cursor: pointer;
+    font-family: inherit; font-size: 18px; font-weight: bold;
+    background: #200; color: #f33; border: 2px solid #f33;
+    padding: 10px 26px; letter-spacing: 2px;
+  }
+  #overlay button:hover { background: #f33; color: #000; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="screen" width="960" height="540"></canvas>
+  <div id="hud">
+    <canvas id="minimap" width="150" height="150"></canvas>
+    <div id="target"></div>
+    <div id="crosshair"></div>
+    <div id="stats">
+      HP <b id="hp">100</b> &nbsp; AMMO <b id="ammo">12</b> &nbsp; SCORE <b id="score">0</b> &nbsp; KILLS <b id="kills">0</b>
+    </div>
+    <div id="flash"></div>
+    <div id="damage"></div>
+  </div>
+  <div id="overlay">
+    <h1>WORD&nbsp;DOOM</h1>
+    <p>Ты попал в мир, целиком состоящий из английских слов. Беги по лабиринту и отстреливай слова — как стены, так и летающие враги.</p>
+    <p class="keys">
+      WASD / стрелки — движение &nbsp;•&nbsp; мышь — обзор<br>
+      ЛКМ / ПРОБЕЛ — стрелять &nbsp;•&nbsp; SHIFT — бег &nbsp;•&nbsp; R — перезарядка<br>
+      ESC — освободить мышь
+    </p>
+    <button id="startBtn">НАЧАТЬ</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+(() => {
+
+// ============================== НАСТРОЙКИ ==============================
+const VIEW_W = 960, VIEW_H = 540;
+const TEX_SIZE = 128;          // размер текстуры стены (квадрат)
+const FOV_PLANE = 0.66;        // ширина плоскости камеры (~66° FOV)
+const MOVE_SPEED = 3.2;        // юнитов/сек
+const RUN_MULT = 1.7;
+const ROT_SPEED = 2.6;         // рад/сек (клавиатура)
+const MOUSE_SENS = 0.0022;
+const SHOOT_COOLDOWN = 0.22;   // сек
+const MAG_SIZE = 12;
+const RELOAD_TIME = 1.1;       // сек
+const WALL_HP = 3;             // выстрелов, чтобы разрушить стену-слово
+const ENEMY_SPEED = 1.15;
+const ENEMY_HP = 2;
+const ENEMY_DAMAGE = 14;       // урон при касании
+const ENEMY_ATTACK_CD = 0.8;
+
+// Словарь — из этих слов строится мир
+const WORDS = [
+  "DOOM","RUN","SHOOT","WORD","ENEMY","FIRE","BLOOD","DARK","FEAR","POWER",
+  "HELL","SOUL","HUNT","RAGE","BLAST","GAME","CODE","DATA","BYTE","NULL",
+  "VOID","DEEP","FAST","HARD","IRON","STEEL","ROCK","BONE","GHOST","DEMON",
+  "NIGHT","STORM","BLADE","FURY","NOVA","PIXEL","RENDER","RAY","CAST","GRID",
+  "MAZE","PATH","DOOR","WALL","FLOOR","CEIL","SKY","MOON","STAR","FLAME"
+];
+const ENEMY_WORDS = ["ENEMY","DEMON","GHOST","HUNTER","FIEND","WRAITH","BEAST","GHOUL"];
+
+// ============================== ХОЛСТ ==============================
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d', { alpha: false });
+const mini = document.getElementById('minimap');
+const mctx = mini.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+function resize() {
+  // вписываем canvas в окно с сохранением пропорций
+  const r = Math.min(window.innerWidth / VIEW_W, window.innerHeight / VIEW_H);
+  canvas.style.width = (VIEW_W * r) + 'px';
+  canvas.style.height = (VIEW_H * r) + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ============================== ЗВУК ==============================
+let actx = null;
+function audio() {
+  if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch(e){} }
+  return actx;
+}
+function blip(freq, dur, type='square', vol=0.18) {
+  const a = audio(); if (!a) return;
+  const o = a.createOscillator(), g = a.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.value = vol;
+  o.connect(g); g.connect(a.destination);
+  const t = a.currentTime;
+  o.start(t);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.stop(t + dur);
+}
+function noiseBurst(dur=0.12, vol=0.25) {
+  const a = audio(); if (!a) return;
+  const n = Math.floor(a.sampleRate * dur);
+  const buf = a.createBuffer(1, n, a.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i=0;i<n;i++) d[i] = (Math.random()*2-1) * (1 - i/n);
+  const src = a.createBufferSource(); src.buffer = buf;
+  const g = a.createGain(); g.gain.value = vol;
+  const f = a.createBiquadFilter(); f.type='lowpass'; f.frequency.value=1800;
+  src.connect(f); f.connect(g); g.connect(a.destination);
+  src.start();
+}
+const sfx = {
+  shoot:  () => { blip(220, 0.08, 'square', 0.16); noiseBurst(0.10, 0.18); },
+  empty:  () => blip(120, 0.05, 'sawtooth', 0.10),
+  reload: () => { blip(440,0.06,'square',0.12); setTimeout(()=>blip(660,0.08,'square',0.12),120); },
+  hit:    () => blip(330, 0.06, 'square', 0.16),
+  kill:   () => { blip(660,0.07,'square',0.18); setTimeout(()=>blip(990,0.10,'square',0.18),70); },
+  hurt:   () => { blip(90, 0.18, 'sawtooth', 0.22); },
+  break:  () => { noiseBurst(0.18, 0.3); blip(160,0.12,'sawtooth',0.18); },
+};
+
+// ============================== КАРТА / ЛАБИРИНТ ==============================
+const MAP_W = 25, MAP_H = 25; // нечётные для генератора
+let map = [];      // 0 = пусто, 1 = стена
+let wallWord = []; // слово для каждой клетки-стены
+let wallHp = [];   // hp стены
+let wallTex = [];  // индекс текстуры (по слову) для клетки
+
+function generateMaze() {
+  // всё заполняем стенами
+  map = []; wallWord = []; wallHp = []; wallTex = [];
+  for (let y=0;y<MAP_H;y++){
+    const row=[], wr=[], hr=[], tr=[];
+    for (let x=0;x<MAP_W;x++){ row.push(1); wr.push(null); hr.push(0); tr.push(-1); }
+    map.push(row); wallWord.push(wr); wallHp.push(hr); wallTex.push(tr);
+  }
+  // рекурсивный проход (DFS) с шагом 2
+  const stack = [[1,1]];
+  map[1][1] = 0;
+  const dirs = [[0,-2],[0,2],[-2,0],[2,0]];
+  while (stack.length) {
+    const [cx,cy] = stack[stack.length-1];
+    // перемешанные направления
+    const order = dirs.slice().sort(()=>Math.random()-0.5);
+    let moved = false;
+    for (const [dx,dy] of order) {
+      const nx=cx+dx, ny=cy+dy;
+      if (nx>0 && nx<MAP_W-1 && ny>0 && ny<MAP_H-1 && map[ny][nx]===1) {
+        map[ny][nx]=0;
+        map[cy+dy/2][cx+dx/2]=0;
+        stack.push([nx,ny]);
+        moved=true; break;
+      }
+    }
+    if (!moved) stack.pop();
+  }
+  // "распутываем" лабиринт: убираем часть внутренних стен -> комнаты/петли
+  for (let y=1;y<MAP_H-1;y++)
+    for (let x=1;x<MAP_W-1;x++)
+      if (map[y][x]===1 && Math.random()<0.34) map[y][x]=0;
+  // гарантированный открытый старт
+  map[1][1]=0; map[1][2]=0; map[2][1]=0;
+  // назначаем слова стенам
+  for (let y=0;y<MAP_H;y++)
+    for (let x=0;x<MAP_W;x++)
+      if (map[y][x]===1) {
+        const w = WORDS[(x*7 + y*13) % WORDS.length];
+        wallWord[y][x] = w;
+        wallHp[y][x] = WALL_HP;
+        wallTex[y][x] = texIndex(w);
+      }
+}
+
+function isWall(x,y) {
+  const ix=x|0, iy=y|0;
+  if (ix<0||iy<0||ix>=MAP_W||iy>=MAP_H) return true;
+  return map[iy][ix]===1;
+}
+
+// ============================== ТЕКСТУРЫ СЛОВ ==============================
+const texCache = new Map();   // слово -> canvas
+const texList = [];           // индекс -> canvas
+function texIndex(word) {
+  if (texCache.has(word)) return texCache.get(word);
+  const i = texList.length;
+  texList.push(makeWallTexture(word));
+  texCache.set(word, i);
+  return i;
+}
+function fitFont(ctx, word, maxW, start) {
+  let s = start;
+  ctx.font = `bold ${s}px "Courier New", monospace`;
+  while (ctx.measureText(word).width > maxW && s > 8) {
+    s -= 2; ctx.font = `bold ${s}px "Courier New", monospace`;
+  }
+  return s;
+}
+function makeWallTexture(word) {
+  const c = document.createElement('canvas');
+  c.width = TEX_SIZE; c.height = TEX_SIZE;
+  const g = c.getContext('2d');
+  // фон с лёгким градиентом
+  const hue = (word.charCodeAt(0)*37 + word.length*11) % 360;
+  g.fillStyle = `hsl(${hue},35%,16%)`;
+  g.fillRect(0,0,TEX_SIZE,TEX_SIZE);
+  const grad = g.createLinearGradient(0,0,0,TEX_SIZE);
+  grad.addColorStop(0,'rgba(255,255,255,.10)');
+  grad.addColorStop(1,'rgba(0,0,0,.35)');
+  g.fillStyle = grad; g.fillRect(0,0,TEX_SIZE,TEX_SIZE);
+  // рамка
+  g.strokeStyle = `hsl(${hue},60%,45%)`;
+  g.lineWidth = 4; g.strokeRect(3,3,TEX_SIZE-6,TEX_SIZE-6);
+  g.strokeStyle = `hsl(${hue},60%,30%)`;
+  g.lineWidth = 2; g.strokeRect(8,8,TEX_SIZE-16,TEX_SIZE-16);
+  // слово
+  g.fillStyle = `hsl(${hue},85%,72%)`;
+  const fs = fitFont(g, word, TEX_SIZE-18, 34);
+  g.textAlign='center'; g.textBaseline='middle';
+  g.shadowColor='rgba(0,0,0,.8)'; g.shadowBlur=4;
+  g.fillText(word, TEX_SIZE/2, TEX_SIZE/2);
+  g.shadowBlur=0;
+  return c;
+}
+function makeEnemyTexture(word) {
+  const c = document.createElement('canvas');
+  c.width = TEX_SIZE; c.height = TEX_SIZE;
+  const g = c.getContext('2d');
+  g.clearRect(0,0,TEX_SIZE,TEX_SIZE);
+  // светящаяся "плакетка"
+  const grad = g.createRadialGradient(64,64,8,64,64,60);
+  grad.addColorStop(0,'rgba(255,40,40,.95)');
+  grad.addColorStop(1,'rgba(120,0,0,0)');
+  g.fillStyle = grad;
+  g.beginPath(); g.arc(64,64,60,0,Math.PI*2); g.fill();
+  g.fillStyle = '#fff';
+  const fs = fitFont(g, word, 110, 26);
+  g.textAlign='center'; g.textBaseline='middle';
+  g.shadowColor='#f00'; g.shadowBlur=8;
+  g.fillText(word, 64, 64);
+  g.shadowBlur=0;
+  return c;
+}
+const enemyTexCache = new Map();
+function enemyTex(word) {
+  if (enemyTexCache.has(word)) return enemyTexCache.get(word);
+  const c = makeEnemyTexture(word);
+  enemyTexCache.set(word, c);
+  return c;
+}
+
+// ============================== ИГРОК / ВРАГИ ==============================
+const player = {
+  x: 1.5, y: 1.5,
+  dirX: 1, dirY: 0,
+  planeX: 0, planeY: FOV_PLANE,
+  hp: 100, ammo: MAG_SIZE, score: 0, kills: 0,
+  reloadT: 0, shootT: 0,
+  muzzleT: 0,
+};
+let enemies = [];
+
+function spawnEnemies(n) {
+  enemies = [];
+  const empties = [];
+  for (let y=1;y<MAP_H-1;y++) for (let x=1;x<MAP_W-1;x++)
+    if (map[y][x]===0 && (Math.abs(x-player.x)+Math.abs(y-player.y))>6) empties.push([x,y]);
+  empties.sort(()=>Math.random()-0.5);
+  for (let i=0;i<n && i<empties.length;i++) {
+    const [x,y] = empties[i];
+    enemies.push({
+      x:x+0.5, y:y+0.5,
+      word: ENEMY_WORDS[i % ENEMY_WORDS.length],
+      hp: ENEMY_HP, alive: true,
+      attackT: 0, bob: Math.random()*Math.PI*2,
+    });
+  }
+}
+
+function rotate(ang) {
+  const cs=Math.cos(ang), sn=Math.sin(ang);
+  const odx=player.dirX, ody=player.dirY;
+  player.dirX = odx*cs - ody*sn;
+  player.dirY = odx*sn + ody*cs;
+  const opx=player.planeX, opy=player.planeY;
+  player.planeX = opx*cs - opy*sn;
+  player.planeY = opx*sn + opy*cs;
+}
+
+function tryMove(nx, ny) {
+  const pad = 0.22;
+  if (!isWall(nx + Math.sign(nx-player.x)*pad, player.y)) player.x = nx;
+  if (!isWall(player.x, ny + Math.sign(ny-player.y)*pad)) player.y = ny;
+}
+
+// ============================== ВВОД ==============================
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code==='Space') { e.preventDefault(); tryShoot(); }
+  if (e.code==='KeyR') tryReload();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+let mouseLocked = false;
+canvas.addEventListener('click', () => {
+  if (!mouseLocked) canvas.requestPointerLock();
+  else tryShoot();
+});
+document.addEventListener('pointerlockchange', () => {
+  mouseLocked = (document.pointerLockElement === canvas);
+});
+document.addEventListener('mousemove', e => {
+  if (mouseLocked) rotate(e.movementX * MOUSE_SENS);
+});
+
+// ============================== СТРЕЛЬБА ==============================
+let zBuffer = new Float32Array(VIEW_W); // дистанция до стены по колонкам
+let targetInfo = null; // {kind, word, dist} что в прицеле
+
+function tryReload() {
+  if (player.reloadT>0) return;
+  if (player.ammo>=MAG_SIZE) return;
+  player.reloadT = RELOAD_TIME;
+  sfx.reload();
+}
+function tryShoot() {
+  if (!running || player.hp<=0) return;
+  if (player.reloadT>0) return;
+  if (player.shootT>0) return;
+  if (player.ammo<=0) { sfx.empty(); tryReload(); return; }
+  player.ammo--; player.shootT = SHOOT_COOLDOWN; player.muzzleT = 0.06;
+  sfx.shoot();
+  flashMuzzle();
+  resolveShot();
+}
+function flashMuzzle() {
+  const f = document.getElementById('flash');
+  f.style.background = 'radial-gradient(circle at 50% 60%, rgba(255,230,150,.45), rgba(255,230,150,0) 45%)';
+  setTimeout(()=>{ f.style.background='radial-gradient(circle, rgba(255,220,120,0), rgba(255,220,120,0))'; }, 55);
+}
+
+// определить, куда попал луч из центра экрана
+function resolveShot() {
+  // центральная колонка
+  const cx = (VIEW_W/2)|0;
+  const wallDist = zBuffer[cx];
+  // ищем ближайшего врага в прицеле (по проекции на экран)
+  let best = null, bestDist = Infinity;
+  const invDet = 1/(player.planeX*player.dirY - player.dirX*player.planeY);
+  for (const e of enemies) {
+    if (!e.alive) continue;
+    const sx = e.x - player.x, sy = e.y - player.y;
+    const tX = invDet*(player.dirY*sx - player.dirX*sy);
+    const tY = invDet*(-player.planeY*sx + player.planeX*sy); // глубина
+    if (tY <= 0.1) continue;
+    const screenX = (VIEW_W/2)*(1 + tX/tY);
+    const halfW = (Math.abs(VIEW_H/tY) ) * 0.5; // половина ширины спрайта ~ как высота
+    if (Math.abs(screenX - VIEW_W/2) < halfW*0.6 && tY < wallDist && tY < bestDist) {
+      best = e; bestDist = tY;
+    }
+  }
+  if (best) {
+    hitEnemy(best, bestDist);
+    targetInfo = {kind:'enemy', word: best.word, dist: bestDist};
+    return;
+  }
+  // иначе — стена
+  if (wallDist < 64) {
+    const ray = castRay((2*cx/VIEW_W - 1)); // вернёт {dist, mx,my, side, wallX}
+    if (ray && map[ray.my] && map[ray.my][ray.mx]===1) {
+      hitWall(ray.mx, ray.my, ray.dist);
+      targetInfo = {kind:'wall', word: wallWord[ray.my][ray.mx], dist: ray.dist};
+      return;
+    }
+  }
+  targetInfo = null;
+}
+
+function hitEnemy(e, dist) {
+  e.hp--; sfx.hit();
+  if (e.hp<=0) {
+    e.alive = false;
+    player.kills++; player.score += 100;
+    sfx.kill();
+  } else {
+    player.score += 10;
+  }
+}
+function hitWall(mx,my,dist) {
+  wallHp[my][mx]--;
+  if (wallHp[my][mx]<=0) {
+    const w = wallWord[my][mx];
+    map[my][mx] = 0;
+    player.score += 25;
+    sfx.break();
+  } else {
+    sfx.hit();
+    player.score += 2;
+  }
+}
+
+// одиночный луч (для стрельбы) — без отрисовки
+function castRay(cameraX) {
+  const rayX = player.dirX + player.planeX*cameraX;
+  const rayY = player.dirY + player.planeY*cameraX;
+  let mapX = player.x|0, mapY = player.y|0;
+  const deltaX = Math.abs(1/rayX), deltaY = Math.abs(1/rayY);
+  let stepX, stepY, sideX, sideY;
+  if (rayX<0){stepX=-1; sideX=(player.x-mapX)*deltaX;} else {stepX=1; sideX=(mapX+1-player.x)*deltaX;}
+  if (rayY<0){stepY=-1; sideY=(player.y-mapY)*deltaY;} else {stepY=1; sideY=(mapY+1-player.y)*deltaY;}
+  let side=0, hit=false;
+  for (let i=0;i<128;i++){
+    if (sideX<sideY){ sideX+=deltaX; mapX+=stepX; side=0; }
+    else { sideY+=deltaY; mapY+=stepY; side=1; }
+    if (mapX<0||mapY<0||mapX>=MAP_W||mapY>=MAP_H){ return null; }
+    if (map[mapY][mapX]===1){ hit=true; break; }
+  }
+  if (!hit) return null;
+  let perp;
+  if (side===0) perp = sideX - deltaX; else perp = sideY - deltaY;
+  if (perp<0.0001) perp=0.0001;
+  return {dist: perp, mx: mapX, my: mapY, side};
+}
+
+// ============================== РЕНДЕР ==============================
+function render() {
+  // потолок и пол
+  const sky = ctx.createLinearGradient(0,0,0,VIEW_H/2);
+  sky.addColorStop(0,'#0a0a14'); sky.addColorStop(1,'#1b1530');
+  ctx.fillStyle = sky; ctx.fillRect(0,0,VIEW_W,VIEW_H/2);
+  const flr = ctx.createLinearGradient(0,VIEW_H/2,0,VIEW_H);
+  flr.addColorStop(0,'#15100a'); flr.addColorStop(1,'#2a1d10');
+  ctx.fillStyle = flr; ctx.fillRect(0,VIEW_H/2,VIEW_W,VIEW_H/2);
+
+  // стены
+  for (let x=0;x<VIEW_W;x++) {
+    const cameraX = 2*x/VIEW_W - 1;
+    const rayX = player.dirX + player.planeX*cameraX;
+    const rayY = player.dirY + player.planeY*cameraX;
+    let mapX = player.x|0, mapY = player.y|0;
+    const deltaX = Math.abs(1/rayX), deltaY = Math.abs(1/rayY);
+    let stepX, stepY, sideX, sideY;
+    if (rayX<0){stepX=-1; sideX=(player.x-mapX)*deltaX;} else {stepX=1; sideX=(mapX+1-player.x)*deltaX;}
+    if (rayY<0){stepY=-1; sideY=(player.y-mapY)*deltaY;} else {stepY=1; sideY=(mapY+1-player.y)*deltaY;}
+    let side=0, hit=false;
+    for (let i=0;i<128;i++){
+      if (sideX<sideY){ sideX+=deltaX; mapX+=stepX; side=0; }
+      else { sideY+=deltaY; mapY+=stepY; side=1; }
+      if (mapX<0||mapY<0||mapX>=MAP_W||mapY>=MAP_H){ hit=true; break; }
+      if (map[mapY][mapX]===1){ hit=true; break; }
+    }
+    if (!hit) { zBuffer[x]=999; continue; }
+    let perp = (side===0) ? (sideX-deltaX) : (sideY-deltaY);
+    if (perp<0.0001) perp=0.0001;
+    zBuffer[x] = perp;
+
+    const lineH = (VIEW_H/perp)|0;
+    let drawStart = (-lineH/2 + VIEW_H/2)|0;
+    let drawEnd = ( lineH/2 + VIEW_H/2)|0;
+    if (drawStart<0) drawStart=0; if (drawEnd>=VIEW_H) drawEnd=VIEW_H-1;
+
+    // X координата текстуры
+    let wallX = (side===0) ? (player.y + perp*rayY) : (player.x + perp*rayX);
+    wallX -= Math.floor(wallX);
+    let texX = (wallX*TEX_SIZE)|0;
+    if ((side===0 && rayX>0) || (side===1 && rayY<0)) texX = TEX_SIZE - texX - 1;
+
+    const tex = texList[ wallTex[mapY][mapX] ] || texList[0];
+    ctx.drawImage(tex, texX, 0, 1, TEX_SIZE, x, drawStart, 1, drawEnd-drawStart+1);
+
+    // затенение по дистанции + стороне
+    const shade = Math.min(0.85, perp/9) + (side===1 ? 0.18 : 0);
+    if (shade>0) {
+      ctx.fillStyle = `rgba(0,0,0,${Math.min(0.92,shade)})`;
+      ctx.fillRect(x, drawStart, 1, drawEnd-drawStart+1);
+    }
+  }
+
+  // враги (спрайты)
+  renderSprites();
+
+  // вспышка выстрела в центре экрана
+  if (player.muzzleT>0) {
+    ctx.fillStyle = 'rgba(255,230,150,'+(player.muzzleT*6)+')';
+    ctx.beginPath(); ctx.arc(VIEW_W/2, VIEW_H*0.62, 26+player.muzzleT*200, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+function renderSprites() {
+  // сортируем по удалённости (дальние — первыми)
+  const list = [];
+  for (const e of enemies) {
+    if (!e.alive) continue;
+    const dx=e.x-player.x, dy=e.y-player.y;
+    list.push({e, d: dx*dx+dy*dy});
+  }
+  list.sort((a,b)=>b.d-a.d);
+
+  const invDet = 1/(player.planeX*player.dirY - player.dirX*player.planeY);
+  for (const it of list) {
+    const e = it.e;
+    const sx = e.x - player.x, sy = e.y - player.y;
+    const tX = invDet*(player.dirY*sx - player.dirX*sy);
+    const tY = invDet*(-player.planeY*sx + player.planeX*sy);
+    if (tY <= 0.1) continue;
+    const screenX = (VIEW_W/2)*(1 + tX/tY);
+    const bob = Math.sin(e.bob)*0.06;
+    const h = Math.abs(VIEW_H/tY) * 0.9;
+    const w = h;
+    const drawStartY = (-h/2 + VIEW_H/2 + bob*VIEW_H/tY)|0;
+    const drawStartX = (screenX - w/2)|0;
+    const drawEndX = (screenX + w/2)|0;
+    const tex = enemyTex(e.word);
+    for (let stripe=drawStartX; stripe<drawEndX; stripe++) {
+      if (stripe<0||stripe>=VIEW_W) continue;
+      if (tY >= zBuffer[stripe]) continue; // за стеной
+      const texX = (((stripe - (screenX - w/2)) / w) * TEX_SIZE)|0;
+      if (texX<0||texX>=TEX_SIZE) continue;
+      ctx.drawImage(tex, texX, 0, 1, TEX_SIZE, stripe, drawStartY, 1, h|0);
+    }
+    // лёгкое затенение по дистанции
+    const shade = Math.min(0.8, tY/10);
+    if (shade>0) {
+      ctx.fillStyle = `rgba(0,0,0,${shade*0.5})`;
+      for (let stripe=Math.max(0,drawStartX); stripe<Math.min(VIEW_W,drawEndX); stripe++) {
+        if (tY < zBuffer[stripe]) ctx.fillRect(stripe, drawStartY, 1, h|0);
+      }
+    }
+  }
+}
+
+// ============================== МИНИКАРТА ==============================
+function renderMinimap() {
+  const S = mini.width / MAP_W;
+  mctx.fillStyle = '#001000'; mctx.fillRect(0,0,mini.width,mini.height);
+  for (let y=0;y<MAP_H;y++) for (let x=0;x<MAP_W;x++) {
+    if (map[y][x]===1) {
+      const hp = wallHp[y][x];
+      mctx.fillStyle = hp>=WALL_HP ? '#2a2' : hp>0 ? '#aa2' : '#2a2';
+      mctx.fillRect(x*S, y*S, S+0.5, S+0.5);
+    }
+  }
+  // враги
+  for (const e of enemies) {
+    if (!e.alive) continue;
+    mctx.fillStyle = '#f33';
+    mctx.fillRect(e.x*S-2, e.y*S-2, 4, 4);
+  }
+  // игрок + направление
+  mctx.fillStyle = '#0ff';
+  mctx.fillRect(player.x*S-2, player.y*S-2, 4, 4);
+  mctx.strokeStyle = '#0ff';
+  mctx.beginPath();
+  mctx.moveTo(player.x*S, player.y*S);
+  mctx.lineTo((player.x+player.dirX*1.5)*S, (player.y+player.dirY*1.5)*S);
+  mctx.stroke();
+}
+
+// ============================== HUD ==============================
+function updateHUD() {
+  document.getElementById('hp').textContent = Math.max(0,Math.round(player.hp));
+  document.getElementById('ammo').textContent = player.ammo;
+  document.getElementById('score').textContent = player.score;
+  document.getElementById('kills').textContent = player.kills;
+  const t = document.getElementById('target');
+  if (player.reloadT>0) t.textContent = 'ПЕРЕЗАРЯДКА...';
+  else if (targetInfo) t.textContent = '▸ ' + targetInfo.word + (targetInfo.kind==='enemy'?' [ВРАГ]':'');
+  else t.textContent = '';
+}
+
+// ============================== ОБНОВЛЕНИЕ ==============================
+let running = false, lastT = 0, gameOver = false;
+
+function update(dt) {
+  if (gameOver) return;
+  // таймеры
+  if (player.shootT>0) player.shootT -= dt;
+  if (player.muzzleT>0) player.muzzleT -= dt;
+  if (player.reloadT>0) {
+    player.reloadT -= dt;
+    if (player.reloadT<=0) { player.ammo = MAG_SIZE; player.reloadT=0; }
+  }
+
+  // движение
+  const speed = MOVE_SPEED * (keys['ShiftLeft']||keys['ShiftRight']?RUN_MULT:1) * dt;
+  const fwd = (keys['KeyW']||keys['ArrowUp']?1:0) - (keys['KeyS']||keys['ArrowDown']?1:0);
+  const strafe = (keys['KeyD']||keys['ArrowRight']?1:0) - (keys['KeyA']||keys['ArrowLeft']?1:0);
+  if (fwd)   tryMove(player.x + player.dirX*speed*fwd, player.y + player.dirY*speed*fwd);
+  if (strafe){
+    // перпендикуляр к dir
+    const px = -player.dirY, py = player.dirX;
+    tryMove(player.x + px*speed*strafe, player.y + py*speed*strafe);
+  }
+  // поворот с клавиатуры (если мышь не захвачена)
+  if (!mouseLocked) {
+    if (keys['ArrowLeft']) rotate(ROT_SPEED*dt);
+    if (keys['ArrowRight']) rotate(-ROT_SPEED*dt);
+  }
+
+  // авто-перезарядка при пустом магазине
+  if (player.ammo<=0 && player.reloadT<=0) tryReload();
+
+  // враги
+  for (const e of enemies) {
+    if (!e.alive) continue;
+    const dx = player.x - e.x, dy = player.y - e.y;
+    const dist = Math.hypot(dx,dy);
+    e.bob += dt*6;
+    if (e.attackT>0) e.attackT -= dt;
+    if (dist < 16) {
+      const sp = ENEMY_SPEED*dt;
+      const nx = e.x + (dx/dist)*sp;
+      const ny = e.y + (dy/dist)*sp;
+      if (!isWall(nx, e.y)) e.x = nx;
+      if (!isWall(e.x, ny)) e.y = ny;
+    }
+    if (dist < 0.9 && e.attackT<=0) {
+      player.hp -= ENEMY_DAMAGE;
+      e.attackT = ENEMY_ATTACK_CD;
+      sfx.hurt();
+      damageFlash();
+      if (player.hp<=0) { player.hp=0; endGame(false); }
+    }
+  }
+
+  // условие победы
+  if (enemies.every(e=>!e.alive)) endGame(true);
+}
+
+function damageFlash() {
+  const d = document.getElementById('damage');
+  d.style.opacity = '1';
+  setTimeout(()=>{ d.style.opacity='0'; }, 130);
+}
+
+function endGame(win) {
+  gameOver = true;
+  const ov = document.getElementById('overlay');
+  ov.classList.remove('hidden');
+  ov.querySelector('h1').textContent = win ? 'ПОБЕДА!' : 'ТЫ МЁРТВ';
+  ov.querySelector('h1').style.color = win ? '#0f0' : '#f00';
+  ov.querySelector('p').innerHTML =
+    `Счёт: <b style="color:#ff0">${player.score}</b> &nbsp; Убито слов: <b style="color:#ff0">${player.kills}</b><br><br>` +
+    (win ? 'Все слова-враги уничтожены. Мир очищен.' : 'Слова поглотили тебя...');
+  ov.querySelector('.keys').textContent = '';
+  ov.querySelector('button').textContent = 'ИГРАТЬ СНОВА';
+}
+
+// ============================== ГЛАВНЫЙ ЦИКЛ ==============================
+function frame(t) {
+  if (!lastT) lastT = t;
+  const dt = Math.min(0.05, (t - lastT)/1000);
+  lastT = t;
+  if (running) {
+    update(dt);
+    render();
+    renderMinimap();
+    updateHUD();
+  }
+  requestAnimationFrame(frame);
+}
+
+function startGame() {
+  generateMaze();
+  player.x=1.5; player.y=1.5;
+  player.dirX=1; player.dirY=0; player.planeX=0; player.planeY=FOV_PLANE;
+  player.hp=100; player.ammo=MAG_SIZE; player.score=0; player.kills=0;
+  player.reloadT=0; player.shootT=0; player.muzzleT=0;
+  gameOver=false; targetInfo=null;
+  spawnEnemies(8);
+  document.getElementById('overlay').classList.add('hidden');
+  running = true;
+  audio(); // разблокировать контекст
+  if (actx && actx.state==='suspended') actx.resume();
+}
+
+document.getElementById('startBtn').addEventListener('click', startGame);
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
