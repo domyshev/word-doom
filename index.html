@@ -97,7 +97,7 @@
   </div>
   <div id="overlay">
     <h1>WORD&nbsp;DOOM</h1>
-    <p>Ты попал в мир, целиком состоящий из английских слов. Беги по лабиринту и отстреливай слова — как стены, так и летающие враги.</p>
+    <p>Ты попал в мир, целиком состоящий из английских слов. Стреляй по красным словам-врагам — после попадания появится <b style="color:#fa0">янтарный русский перевод</b>. Перебей все переводы слова, чтобы покончить с врагом насовсем. Слова не кончаются: очистил волну — появится новая.</p>
     <p class="keys">
       WASD / стрелки — движение &nbsp;•&nbsp; мышь — обзор<br>
       ЛКМ / ПРОБЕЛ — стрелять &nbsp;•&nbsp; SHIFT — бег &nbsp;•&nbsp; R — перезарядка<br>
@@ -107,6 +107,7 @@
   </div>
 </div>
 
+<script src="words.js"></script>
 <script>
 "use strict";
 (() => {
@@ -128,15 +129,30 @@ const ENEMY_HP = 2;
 const ENEMY_DAMAGE = 14;       // урон при касании
 const ENEMY_ATTACK_CD = 0.8;
 
-// Словарь — из этих слов строится мир
-const WORDS = [
-  "DOOM","RUN","SHOOT","WORD","ENEMY","FIRE","BLOOD","DARK","FEAR","POWER",
-  "HELL","SOUL","HUNT","RAGE","BLAST","GAME","CODE","DATA","BYTE","NULL",
-  "VOID","DEEP","FAST","HARD","IRON","STEEL","ROCK","BONE","GHOST","DEMON",
-  "NIGHT","STORM","BLADE","FURY","NOVA","PIXEL","RENDER","RAY","CAST","GRID",
-  "MAZE","PATH","DOOR","WALL","FLOOR","CEIL","SKY","MOON","STAR","FLAME"
-];
-const ENEMY_WORDS = ["ENEMY","DEMON","GHOST","HUNTER","FIEND","WRAITH","BEAST","GHOUL"];
+// Словарь берётся из words.js: DICTIONARY — объект, узлы (ключи) которого это темы,
+// внутри каждой темы — массив слов; каждое слово это объект {en, ru} (ru может быть
+// массивом переводов). Стены украшаются английскими словами, враги живут парами.
+const DICT = window.DICTIONARY || {};
+const ALL_PAIRS = [].concat(...Object.values(DICT));
+// английские слова для текстур стен
+const WORDS = ALL_PAIRS.length ? ALL_PAIRS.map(p => p.en)
+  : ["DOOM","FIRE","BLOOD","GHOST","DEMON","STORM","BLADE","VOID"];
+
+// Создать врага по словарной паре. Фаза 'en' — показываем английское слово;
+// после попадания переходим в фазу 'ru' и по очереди перебиваем все переводы.
+function makeEnemy(x, y, pair) {
+  const rus = Array.isArray(pair.ru) ? pair.ru.slice() : [pair.ru];
+  return {
+    x, y,
+    pair,
+    phase: 'en',
+    ruLeft: rus,        // ещё неперебитые переводы
+    word: pair.en,      // текущее отображаемое слово
+    alive: true,
+    attackT: 0, bob: Math.random()*Math.PI*2,
+    hitT: 0,            // вспышка при попадании
+  };
+}
 
 // ============================== ХОЛСТ ==============================
 const canvas = document.getElementById('screen');
@@ -296,30 +312,34 @@ function makeWallTexture(word) {
   g.shadowBlur=0;
   return c;
 }
-function makeEnemyTexture(word) {
+function makeEnemyTexture(word, phase) {
   const c = document.createElement('canvas');
   c.width = TEX_SIZE; c.height = TEX_SIZE;
   const g = c.getContext('2d');
   g.clearRect(0,0,TEX_SIZE,TEX_SIZE);
-  // светящаяся "плакетка"
+  // светящаяся "плакетка": en — красная, ru (перевод) — янтарная
+  const c0 = phase === 'ru' ? 'rgba(255,170,40,.95)' : 'rgba(255,40,40,.95)';
+  const c1 = phase === 'ru' ? 'rgba(120,80,0,0)'     : 'rgba(120,0,0,0)';
   const grad = g.createRadialGradient(64,64,8,64,64,60);
-  grad.addColorStop(0,'rgba(255,40,40,.95)');
-  grad.addColorStop(1,'rgba(120,0,0,0)');
+  grad.addColorStop(0, c0);
+  grad.addColorStop(1, c1);
   g.fillStyle = grad;
   g.beginPath(); g.arc(64,64,60,0,Math.PI*2); g.fill();
   g.fillStyle = '#fff';
   const fs = fitFont(g, word, 110, 26);
   g.textAlign='center'; g.textBaseline='middle';
-  g.shadowColor='#f00'; g.shadowBlur=8;
+  g.shadowColor = phase === 'ru' ? '#fa0' : '#f00';
+  g.shadowBlur=8;
   g.fillText(word, 64, 64);
   g.shadowBlur=0;
   return c;
 }
 const enemyTexCache = new Map();
-function enemyTex(word) {
-  if (enemyTexCache.has(word)) return enemyTexCache.get(word);
-  const c = makeEnemyTexture(word);
-  enemyTexCache.set(word, c);
+function enemyTex(word, phase) {
+  const key = phase + ':' + word;
+  if (enemyTexCache.has(key)) return enemyTexCache.get(key);
+  const c = makeEnemyTexture(word, phase);
+  enemyTexCache.set(key, c);
   return c;
 }
 
@@ -336,18 +356,15 @@ let enemies = [];
 
 function spawnEnemies(n) {
   enemies = [];
+  if (ALL_PAIRS.length === 0) return;
   const empties = [];
   for (let y=1;y<MAP_H-1;y++) for (let x=1;x<MAP_W-1;x++)
     if (map[y][x]===0 && (Math.abs(x-player.x)+Math.abs(y-player.y))>6) empties.push([x,y]);
   empties.sort(()=>Math.random()-0.5);
   for (let i=0;i<n && i<empties.length;i++) {
     const [x,y] = empties[i];
-    enemies.push({
-      x:x+0.5, y:y+0.5,
-      word: ENEMY_WORDS[i % ENEMY_WORDS.length],
-      hp: ENEMY_HP, alive: true,
-      attackT: 0, bob: Math.random()*Math.PI*2,
-    });
+    const pair = ALL_PAIRS[Math.floor(Math.random()*ALL_PAIRS.length)];
+    enemies.push(makeEnemy(x+0.5, y+0.5, pair));
   }
 }
 
@@ -436,7 +453,7 @@ function resolveShot() {
   }
   if (best) {
     hitEnemy(best, bestDist);
-    targetInfo = {kind:'enemy', word: best.word, dist: bestDist};
+    targetInfo = {kind:'enemy', word: best.word, phase: best.phase, dist: bestDist};
     return;
   }
   // иначе — стена
@@ -452,13 +469,27 @@ function resolveShot() {
 }
 
 function hitEnemy(e, dist) {
-  e.hp--; sfx.hit();
-  if (e.hp<=0) {
-    e.alive = false;
-    player.kills++; player.score += 100;
-    sfx.kill();
+  e.hitT = 0.14;
+  if (e.phase === 'en') {
+    // английское слово сбито — появляется русский перевод
+    e.phase = 'ru';
+    e.word = e.ruLeft[0] || e.pair.ru[0];
+    player.score += 15;
+    sfx.hit();
   } else {
-    player.score += 10;
+    // фаза перевода: перебиваем все переводы по очереди
+    const idx = e.ruLeft.indexOf(e.word);
+    if (idx >= 0) e.ruLeft.splice(idx, 1);
+    if (e.ruLeft.length === 0) {
+      // все переводы перебиты — враг повержен насовсем
+      e.alive = false;
+      player.kills++; player.score += 100;
+      sfx.kill();
+    } else {
+      e.word = e.ruLeft[0];
+      player.score += 20;
+      sfx.hit();
+    }
   }
 }
 function hitWall(mx,my,dist) {
@@ -585,13 +616,20 @@ function renderSprites() {
     const drawStartY = (-h/2 + VIEW_H/2 + bob*VIEW_H/tY)|0;
     const drawStartX = (screenX - w/2)|0;
     const drawEndX = (screenX + w/2)|0;
-    const tex = enemyTex(e.word);
+    const tex = enemyTex(e.word, e.phase);
     for (let stripe=drawStartX; stripe<drawEndX; stripe++) {
       if (stripe<0||stripe>=VIEW_W) continue;
       if (tY >= zBuffer[stripe]) continue; // за стеной
       const texX = (((stripe - (screenX - w/2)) / w) * TEX_SIZE)|0;
       if (texX<0||texX>=TEX_SIZE) continue;
       ctx.drawImage(tex, texX, 0, 1, TEX_SIZE, stripe, drawStartY, 1, h|0);
+    }
+    // вспышка при попадании
+    if (e.hitT>0) {
+      ctx.fillStyle = `rgba(255,255,255,${Math.min(0.8, e.hitT*6)})`;
+      for (let stripe=Math.max(0,drawStartX); stripe<Math.min(VIEW_W,drawEndX); stripe++) {
+        if (tY < zBuffer[stripe]) ctx.fillRect(stripe, drawStartY, 1, h|0);
+      }
     }
     // лёгкое затенение по дистанции
     const shade = Math.min(0.8, tY/10);
@@ -639,8 +677,14 @@ function updateHUD() {
   document.getElementById('kills').textContent = player.kills;
   const t = document.getElementById('target');
   if (player.reloadT>0) t.textContent = 'ПЕРЕЗАРЯДКА...';
-  else if (targetInfo) t.textContent = '▸ ' + targetInfo.word + (targetInfo.kind==='enemy'?' [ВРАГ]':'');
-  else t.textContent = '';
+  else if (targetInfo) {
+    if (targetInfo.kind==='enemy') {
+      t.textContent = '▸ ' + targetInfo.word +
+        (targetInfo.phase==='ru' ? ' [ПЕРЕВОД — добей!]' : ' [ВРАГ]');
+    } else {
+      t.textContent = '▸ ' + targetInfo.word;
+    }
+  } else t.textContent = '';
 }
 
 // ============================== ОБНОВЛЕНИЕ ==============================
@@ -681,6 +725,7 @@ function update(dt) {
     const dx = player.x - e.x, dy = player.y - e.y;
     const dist = Math.hypot(dx,dy);
     e.bob += dt*6;
+    if (e.hitT>0) e.hitT -= dt;
     if (e.attackT>0) e.attackT -= dt;
     if (dist < 16) {
       const sp = ENEMY_SPEED*dt;
@@ -698,8 +743,11 @@ function update(dt) {
     }
   }
 
-  // условие победы
-  if (enemies.every(e=>!e.alive)) endGame(true);
+  // слова не исчезают: если всю волну перебили —
+  // появляется новая, из новых случайных пар словаря
+  if (enemies.length > 0 && enemies.every(e=>!e.alive)) {
+    spawnEnemies(8);
+  }
 }
 
 function damageFlash() {
